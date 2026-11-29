@@ -9,6 +9,7 @@ bytemuck = "1.25.2"
 memmap2 = "0.9.12"
 naga = { version = "30.0.2", features = ["wgsl-in", "spv-out"] }
 pollster = "1.0.3"
+libc = "0.2"
 rayon = "1.12.0"
 wgpu = "30.0.2"
 

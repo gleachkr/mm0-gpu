@@ -154,53 +154,84 @@ impl<'a> Mmb<'a> {
         })
     }
 
+    /// Number of statements in a well-formed proof stream: each declares
+    /// exactly one sort, term or theorem.
+    pub fn n_statements(&self) -> usize {
+        self.sorts.len() + self.terms.len() + self.thms.len()
+    }
+
     /// Walk the statement chain. Checks the statement framing and that the
     /// stream declares exactly the sorts, terms and theorems of the tables.
     pub fn statements(&self) -> Res<Vec<Stmt>> {
-        let d = self.d;
+        let mut w = Walk::new(self);
         let mut out = Vec::new();
-        let (mut ns, mut nt, mut nth) = (0usize, 0usize, 0usize);
-        let mut p = self.p_proof;
-        loop {
-            ensure!("proof command out of range", p < d.len());
-            if d[p] == P_END {
-                break;
-            }
-            let (kind, data, sz) = unpack(d, p)?;
-            let next = p + data as usize;
-            ensure!("proof command out of range", next + CMD_MAX_SIZE <= d.len());
-            ensure!("Next statement incorrect", data as usize >= sz);
-            let st = Stmt {
-                off: p,
-                body: p + sz,
-                next,
-                kind,
-                n_sorts: ns as u8,
-                n_terms: nt as u32,
-                n_thms: nth as u32,
-            };
-            match kind {
-                STMT_SORT => {
-                    ensure!("Next statement incorrect", data as usize == sz);
-                    ensure!("Step sort overflow", ns < self.sorts.len());
-                    ns += 1;
-                }
-                STMT_DEF | STMT_LOCAL_DEF => {
-                    ensure!("Step term overflow", nt < self.terms.len());
-                    nt += 1;
-                }
-                STMT_AXIOM | STMT_THM | STMT_LOCAL_THM => {
-                    ensure!("Step theorem overflow", nth < self.thms.len());
-                    nth += 1;
-                }
-                _ => return Err("bad statement command"),
-            }
+        while let Some(st) = w.next()? {
             out.push(st);
-            p = next;
         }
-        ensure!("not all sorts proved", ns == self.sorts.len());
-        ensure!("not all terms proved", nt == self.terms.len());
-        ensure!("not all theorems proved", nth == self.thms.len());
         Ok(out)
+    }
+}
+
+/// The statement chain, one statement at a time (see `Mmb::statements`).
+pub struct Walk<'m, 'a> {
+    m: &'m Mmb<'a>,
+    p: usize,
+    ns: usize,
+    nt: usize,
+    nth: usize,
+}
+
+impl<'m, 'a> Walk<'m, 'a> {
+    pub fn new(m: &'m Mmb<'a>) -> Self {
+        Walk { m, p: m.p_proof, ns: 0, nt: 0, nth: 0 }
+    }
+
+    /// Offset of the next statement command. `next` reads `CMD_MAX_SIZE`
+    /// bytes there (fewer at the end of the file) and nothing else.
+    pub fn pos(&self) -> usize {
+        self.p
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Res<Option<Stmt>> {
+        let (d, p) = (self.m.d, self.p);
+        ensure!("proof command out of range", p < d.len());
+        if d[p] == P_END {
+            ensure!("not all sorts proved", self.ns == self.m.sorts.len());
+            ensure!("not all terms proved", self.nt == self.m.terms.len());
+            ensure!("not all theorems proved", self.nth == self.m.thms.len());
+            return Ok(None);
+        }
+        let (kind, data, sz) = unpack(d, p)?;
+        let next = p + data as usize;
+        ensure!("proof command out of range", next + CMD_MAX_SIZE <= d.len());
+        ensure!("Next statement incorrect", data as usize >= sz);
+        let st = Stmt {
+            off: p,
+            body: p + sz,
+            next,
+            kind,
+            n_sorts: self.ns as u8,
+            n_terms: self.nt as u32,
+            n_thms: self.nth as u32,
+        };
+        match kind {
+            STMT_SORT => {
+                ensure!("Next statement incorrect", data as usize == sz);
+                ensure!("Step sort overflow", self.ns < self.m.sorts.len());
+                self.ns += 1;
+            }
+            STMT_DEF | STMT_LOCAL_DEF => {
+                ensure!("Step term overflow", self.nt < self.m.terms.len());
+                self.nt += 1;
+            }
+            STMT_AXIOM | STMT_THM | STMT_LOCAL_THM => {
+                ensure!("Step theorem overflow", self.nth < self.m.thms.len());
+                self.nth += 1;
+            }
+            _ => return Err("bad statement command"),
+        }
+        self.p = next;
+        Ok(Some(st))
     }
 }

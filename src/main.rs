@@ -1,4 +1,4 @@
-use mm0_gpu::{cpu, flat, gpu, mmb, spec, tables};
+use mm0_gpu::{cpu, feed, flat, gpu, mmb, spec, tables};
 
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,41 +62,45 @@ fn main() {
         std::process::exit(2)
     };
     let m = mmb::Mmb::parse(&map).unwrap_or_else(|e| fail(e));
-    // GPU mode: build the engine (pipelines, table upload, stream parsing)
-    // while another thread walks the statement chain.
+    let m = &m;
     let cap = cap << 20;
-    let mut engine = None;
-    let stmts = if mode == 2 {
-        let tb = tables::Tables::build(&m, false);
-        let (st, g) = std::thread::scope(|sc| {
-            let h = sc.spawn(|| m.statements());
-            let g = gpu::Gpu::new(&m, &tb, 1 << 19, cap, opts);
-            (h.join().unwrap(), g)
-        });
-        engine = Some((tb, g));
-        st
-    } else {
-        m.statements()
-    }
-    .unwrap_or_else(|e| fail(e));
-    let t1 = Instant::now();
-
-    // The specification is matched on its own threads while the proofs are
-    // checked. A mismatch ends the run at once.
-    let spec_text = spec_text.map(|h| h.join().unwrap());
+    // The file is read, walked and checked as a stream (see `feed`), so a
+    // file that is not in memory yet is checked while it arrives.
+    let feed = feed::Feed::new(m);
+    let feed = &feed;
+    let nthreads = rayon::current_num_threads();
     std::thread::scope(|sc| {
-        let (m, stmts) = (&m, &stmts);
-        let spec_job = spec_text.as_ref().map(|src| {
+        let (map, file) = (&map, &file);
+        sc.spawn(move || feed.read(map, file, std::env::var("MM0_NOPREFETCH").is_err()));
+        sc.spawn(move || {
+            feed.walk();
+            if std::env::var("MM0_TIMES").is_ok() {
+                eprintln!("  statement walk done at {:.3}s", t0.elapsed().as_secs_f64());
+            }
+        });
+        // The specification is matched on its own threads once the statement
+        // list is complete. A mismatch ends the run at once.
+        let spec_job = spec_text.map(|h| {
             sc.spawn(move || {
-                spec::check(m, stmts, src, threads).unwrap_or_else(|e| {
+                let src = h.join().unwrap();
+                if !feed.wait_done() {
+                    return None;
+                }
+                Some(spec::check(m, feed.stmts.get(), &src, threads).unwrap_or_else(|e| {
                     eprintln!("error: specification: {e}");
                     std::process::exit(2)
-                })
+                }))
             })
         });
-        // Which statements still need the reference checker?
-        let mut need_cpu = vec![true; stmts.len()];
+
+        // Statements the first pass leaves to the reference checker.
+        let mut need_cpu = vec![mode == 1; m.n_statements()];
+        let mut t1 = Instant::now();
         if mode == 1 {
+            if !feed.wait_done() {
+                fail(feed.error.lock().unwrap().unwrap());
+            }
+            let stmts = feed.stmts.get();
             let tb = tables::Tables::build(&m, true);
             let rows = flat::stmt_rows(&m, &tb, &stmts);
             let nlim: usize = std::env::var("MM0_LIMIT").ok().and_then(|s| s.parse().ok()).unwrap_or(stmts.len());
@@ -129,110 +133,91 @@ fn main() {
                 "flat: tables {:.3}s, check {:.3}s; {} statements ({:.1} MB) left to the reference checker",
                 (ta - t1).as_secs_f64(), ta.elapsed().as_secs_f64(), nb, bytes as f64 / 1e6
             );
+            t1 = Instant::now();
         }
-        if let Some((tb, mut g)) = engine {
-            let rows = flat::stmt_rows(&m, &tb, &stmts);
-            let ta = Instant::now();
-            eprintln!("setup (tables, engine, statement walk) {:.3}s, statement rows {:.3}s", (t1 - t0).as_secs_f64(), (ta - t1).as_secs_f64());
-            let maxb = (cap * 2) as usize;
-            let mut batches = vec![];
-            let mut b0 = 0;
-            for i in 0..stmts.len() {
-                if i > b0 && (stmts[i].next - stmts[b0].off > maxb || i - b0 >= (1 << 19) - 1) {
-                    batches.push(b0..i);
-                    b0 = i;
-                }
-            }
-            batches.push(b0..stmts.len());
-            let tb_ = Instant::now();
-            let (mut nb, mut bytes, mut bailed) = (0, 0, 0);
-            let stages = g.stages();
-            // An uploader thread copies batch i into staging buffer i % 2 while
-            // the GPU works on batch i - 1. It may refill a buffer only once the
-            // GPU has copied the batch it held (i - 2) into VRAM.
-            let copied = std::sync::atomic::AtomicUsize::new(0);
-            let done = AtomicBool::new(false);
-            // Hybrid mode: the GPU takes batches from the front of the file while
-            // CPU workers run the reference checker on statements taken from the
-            // back. `frontier` = (statements below this are the GPU's, statements
-            // from this on are the CPU's); they stop when the two meet.
-            let frontier = std::sync::Mutex::new((0usize, stmts.len()));
+        if mode != 1 {
+            // CPU workers and (in the GPU modes) the GPU claim runs of
+            // statements from the front of the stream as they are published.
+            let workers = match (mode, hybrid) {
+                (0, _) => nthreads,
+                (_, true) => nthreads.saturating_sub(1).max(1),
+                _ => 0,
+            };
+            let unit: usize = std::env::var("MM0_UNIT").ok().and_then(|s| s.parse().ok()).unwrap_or(1 << 20);
             let cpu_err = std::sync::Mutex::new(None::<(usize, &'static str)>);
             let cpu_sorry = AtomicBool::new(false);
-            let (tx, rx) = std::sync::mpsc::sync_channel::<usize>(0);
+            let (cpu_n, cpu_bytes) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+            let (mut nb, mut bytes, mut bailed) = (0, 0, 0);
+            let mut gpu_report = None;
             std::thread::scope(|sc| {
-                let (batches, rows, stmts, m, copied, stages) = (&batches, &rows, &stmts, &m, &copied, &stages);
-                let (done, frontier, cpu_err, cpu_sorry) = (&done, &frontier, &cpu_err, &cpu_sorry);
-                let workers = if hybrid { rayon::current_num_threads().saturating_sub(1).max(1) } else { 0 };
+                let (cpu_err, cpu_sorry, cpu_n, cpu_bytes) = (&cpu_err, &cpu_sorry, &cpu_n, &cpu_bytes);
                 for _ in 0..workers {
                     sc.spawn(move || {
                         let mut c = cpu::Checker::default();
-                        loop {
-                            // claim about 1 MB of statements from the back
-                            let (lo, hi) = {
-                                let mut f = frontier.lock().unwrap();
-                                let hi = f.1;
-                                let mut lo = hi;
-                                while lo > f.0 && stmts[hi - 1].next - stmts[lo - 1].off < 1 << 20 {
-                                    lo -= 1;
-                                }
-                                if lo > f.0 && lo == hi {
-                                    lo -= 1;
-                                }
-                                f.1 = lo;
-                                (lo, hi)
-                            };
-                            if lo == hi {
-                                break;
-                            }
-                            for st in &stmts[lo..hi] {
+                        while let Some(r) = feed.claim(unit / 16, unit, usize::MAX) {
+                            let stmts = &feed.stmts.get()[r];
+                            for st in stmts {
                                 if let Err(e) = c.check_stmt(m, st) {
                                     cpu_err.lock().unwrap().get_or_insert((st.off, e));
                                 }
                             }
+                            cpu_n.fetch_add(stmts.len(), Ordering::Relaxed);
+                            cpu_bytes.fetch_add(stmts.last().unwrap().next - stmts[0].off, Ordering::Relaxed);
                             if c.uses_sorry {
                                 cpu_sorry.store(true, Ordering::Relaxed);
                             }
                         }
                     });
                 }
+                if mode != 2 {
+                    return;
+                }
+                // The term and theorem tables come first in the file.
+                feed.wait_read(m.p_proof);
+                let tb = tables::Tables::build(m, false);
+                let mut g = gpu::Gpu::new(m, &tb, 1 << 19, cap, opts);
+                let tb = &tb;
+                eprintln!("setup (tables, engine) {:.3}s", t0.elapsed().as_secs_f64());
+                let tb_ = Instant::now();
+                let maxb = (cap * 2) as usize;
+                let stages = g.stages();
+                let stages = &stages;
+                // An uploader thread copies batch i into staging buffer i % 2 while
+                // the GPU works on batch i - 1. It may refill a buffer only once the
+                // GPU has copied the batch it held (i - 2) into VRAM.
+                let copied = std::sync::atomic::AtomicUsize::new(0);
+                let copied = &copied;
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, std::ops::Range<usize>, Vec<flat::SRow>)>(0);
+                let (need_cpu, nb, bytes, bailed, gr) = (&mut need_cpu, &mut nb, &mut bytes, &mut bailed, &mut g);
+                std::thread::scope(move |sc| {
                 sc.spawn(move || {
-                    for (i, r) in batches.iter().enumerate() {
-                        while copied.load(Ordering::Acquire) + 2 <= i && !done.load(Ordering::Acquire) {
+                    let mut i = 0;
+                    while let Some(r) = feed.claim(maxb, maxb, (1 << 19) - 1) {
+                        let stmts = &feed.stmts.get()[r.clone()];
+                        let rows = flat::stmt_rows(m, tb, stmts);
+                        while copied.load(Ordering::Acquire) + 2 <= i {
                             std::thread::yield_now();
                         }
-                        if done.load(Ordering::Acquire) {
+                        gpu::fill(stages[i % 2], m, &rows, stmts.last().unwrap().next);
+                        if tx.send((i, r, rows)).is_err() {
                             break;
                         }
-                        gpu::fill(stages[i % 2], m, &rows[r.clone()], stmts[r.end - 1].next);
-                        if tx.send(i).is_err() {
-                            break;
-                        }
+                        i += 1;
                     }
                 });
-                for (i, r0) in batches.iter().enumerate() {
-                    assert_eq!(rx.recv().unwrap(), i);
-                    // Claim the batch, or what the CPU workers have left of it.
-                    let end = {
-                        let mut f = frontier.lock().unwrap();
-                        let end = r0.end.min(f.1);
-                        f.0 = end.max(f.0);
-                        end
-                    };
-                    if end <= r0.start {
-                        break;
-                    }
+                for (i, r0, rows) in rx {
+                    let stmts = feed.stmts.get();
                     // The stack only grows when a batch has to be split; the
-                    // halves go through the third staging buffer (as does a
-                    // batch the CPU workers have eaten into).
-                    let mut work = vec![if end == r0.end { (r0.clone(), i % 2) } else { (r0.start..end, 2) }];
+                    // halves go through the third staging buffer.
+                    let mut work = vec![(r0.clone(), i % 2)];
                     let mut first = true;
                     while let Some((r, st)) = work.pop() {
                         let hi = stmts[r.end - 1].next;
-                        let res = if st == 2 && !gpu::fill(stages[2], m, &rows[r.clone()], hi) {
+                        let rows = &rows[r.start - r0.start..r.end - r0.start];
+                        let res = if st == 2 && !gpu::fill(stages[2], m, rows, hi) {
                             Err(gpu::Bail::TooBig("staging"))
                         } else {
-                            g.check(&rows[r.clone()], hi, st)
+                            gr.check(rows, hi, st)
                         };
                         if first {
                             // (a failed check may not have copied, but then nothing reads the buffer again)
@@ -242,14 +227,14 @@ fn main() {
                         match res {
                             Ok(v) => {
                                 if std::env::var("MM0_WHY").is_ok() {
-                                    let bad = r.clone().zip(&v).filter(|(i, ok)| !**ok && rows[*i].eligible).count();
+                                    let bad = rows.iter().zip(&v).filter(|(row, ok)| !**ok && row.eligible).count();
                                     eprintln!("batch {r:?}: {bad} eligible statements rejected");
                                 }
                                 for (i, ok) in r.clone().zip(v) {
                                     need_cpu[i] = !ok;
                                     if !ok {
-                                        nb += 1;
-                                        bytes += stmts[i].next - stmts[i].off;
+                                        *nb += 1;
+                                        *bytes += stmts[i].next - stmts[i].off;
                                     }
                                 }
                             }
@@ -260,21 +245,17 @@ fn main() {
                             }
                             Err(e) => {
                                 eprintln!("gpu: batch of {} statements left to the CPU: {e:?}", r.len());
-                                bailed += r.len();
+                                *bailed += r.len();
+                                need_cpu[r].fill(true);
                             }
                         }
                     }
                 }
-                done.store(true, Ordering::Release);
-                drop(rx);
+                });
+                gpu_report = Some((tb_.elapsed().as_secs_f64(), g));
             });
-            let cpu_from = frontier.lock().unwrap().1;
-            if hybrid {
-                let b: usize = stmts[cpu_from..].iter().map(|s| s.next - s.off).sum();
-                eprintln!("hybrid: CPU workers checked {} statements ({:.1} MB) from the back", stmts.len() - cpu_from, b as f64 / 1e6);
-            }
-            for n in &mut need_cpu[cpu_from..] {
-                *n = false;
+            if let Some(e) = *feed.error.lock().unwrap() {
+                fail(e);
             }
             if let Some((off, e)) = *cpu_err.lock().unwrap() {
                 fail(&format!("statement at {off:#X}: {e}"));
@@ -283,10 +264,18 @@ fn main() {
                 eprintln!("error: some theorems used sorry");
                 std::process::exit(3);
             }
-            eprintln!(
-                "gpu: check {:.3}s; {} statements ({:.1} MB) + {} bailed left to the reference checker",
-                tb_.elapsed().as_secs_f64(), nb, bytes as f64 / 1e6, bailed
-            );
+            if workers > 0 {
+                eprintln!(
+                    "cpu: {workers} workers checked {} statements ({:.1} MB)",
+                    cpu_n.load(Ordering::Relaxed),
+                    cpu_bytes.load(Ordering::Relaxed) as f64 / 1e6
+                );
+            }
+            if let Some((secs, g)) = gpu_report {
+                eprintln!(
+                    "gpu: check {secs:.3}s; {nb} statements ({:.1} MB) + {bailed} bailed left to the reference checker",
+                    bytes as f64 / 1e6
+                );
             if std::env::var("MM0_TIMES").is_ok() {
                 eprintln!("  totals: tokens {} slots {} jobs {} scratch {} heap {} conv {}", g.counts[0], g.counts[1], g.counts[2], g.counts[3], g.counts[4], g.counts[5]);
                 if g.ndef != 0 {
@@ -303,23 +292,40 @@ fn main() {
                     eprintln!("  {n:14} {:.1} ms", t * 1e3);
                 }
             }
+            }
+            t1 = Instant::now();
         }
-        let t1 = Instant::now();
+        let stmts = feed.stmts.get();
 
         let sorry = AtomicBool::new(false);
-        // Big statements first, so the work-stealing pool balances well.
-        let mut order: Vec<u32> = (0..stmts.len() as u32).filter(|&i| need_cpu[i as usize]).collect();
-        order.sort_unstable_by_key(|&i| std::cmp::Reverse(stmts[i as usize].next - stmts[i as usize].off));
-        let res = order
+        // Work units are runs of statements in file order, of about 64 KB of
+        // proof each: neighbouring statements share cache lines and table
+        // entries, and a task per statement costs more than a small proof.
+        // The biggest units go first so the work-stealing pool balances.
+        let order: Vec<u32> = (0..stmts.len() as u32).filter(|&i| need_cpu[i as usize]).collect();
+        let unit: usize = std::env::var("MM0_UNIT").ok().and_then(|s| s.parse().ok()).unwrap_or(64 << 10);
+        let mut units: Vec<(usize, std::ops::Range<usize>)> = vec![];
+        let (mut u0, mut bytes) = (0, 0);
+        for (k, &i) in order.iter().enumerate() {
+            bytes += stmts[i as usize].next - stmts[i as usize].off;
+            if bytes >= unit || k + 1 == order.len() {
+                units.push((bytes, u0..k + 1));
+                (u0, bytes) = (k + 1, 0);
+            }
+        }
+        units.sort_by_key(|u| std::cmp::Reverse(u.0));
+        let res = units
             .par_iter()
             .with_max_len(1)
-            .map_init(cpu::Checker::default, |c, &i| {
-                let st = &stmts[i as usize];
-                let r = c.check_stmt(&m, st);
+            .map_init(cpu::Checker::default, |c, (_, r)| {
+                for &i in &order[r.clone()] {
+                    let st = &stmts[i as usize];
+                    c.check_stmt(m, st).map_err(|e| (st.off, e))?;
+                }
                 if c.uses_sorry {
                     sorry.store(true, Ordering::Relaxed);
                 }
-                r.map_err(|e| (st.off, e))
+                Ok(())
             })
             .try_reduce(|| (), |_, _| Ok(()));
         let t2 = Instant::now();
@@ -328,7 +334,7 @@ fn main() {
             fail(&format!("statement at {off:#X}: {e}"));
         }
         eprintln!(
-            "{} statements, {:.1} MB: scan {:.3}s, check {:.3}s ({:.0} MB/s)",
+            "{} statements, {:.1} MB: first pass {:.3}s, fallback {:.3}s ({:.0} MB/s)",
             stmts.len(),
             map.len() as f64 / 1e6,
             (t1 - t0).as_secs_f64(),
@@ -340,10 +346,11 @@ fn main() {
             std::process::exit(3);
         }
         match spec_job.map(|h| h.join().unwrap()) {
-            Some(r) => eprintln!(
+            Some(Some(r)) => eprintln!(
                 "proofs OK, specification OK ({} statements; skeleton {:.3}s, match {:.3}s)",
                 r.statements, r.skeleton_s, r.match_s
             ),
+            Some(None) => unreachable!("the statement walk failed"),
             None => eprintln!("proofs OK (the .mm0 specification was NOT checked)"),
         }
     });

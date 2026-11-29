@@ -4,3 +4,4 @@ pub mod flat;
 pub mod tables;
 pub mod gpu;
 pub mod spec;
+pub mod feed;
