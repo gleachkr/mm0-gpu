@@ -4,9 +4,10 @@
 //!
 //! usage: specfuzz MM0-C FILE.mmb FILE.mm0 [ITERS] [ONLY_ITER]
 //!
-//! Even iterations mutate the specification text (tokens, lines, bytes);
-//! odd ones mutate the proof file's table data for a public statement
-//! (binder types, unify streams, table entries). MM0-C should be a build
+//! Iterations cycle through three kinds of mutant: of the specification text
+//! (tokens, lines, bytes); of the proof file's table data for a public
+//! statement (binder types, unify streams, table entries); and of the proof
+//! stream, which tests the proof checker itself. MM0-C should be a build
 //! with raised limits (tools/build-mm0c.sh). `SPECFUZZ_TMP` names the
 //! directory for mutant files (default: the system temp directory).
 use mm0_gpu::{cpu, mmb, spec};
@@ -130,6 +131,23 @@ fn mutate_mmb(orig: &[u8], m: &mmb::Mmb, pubs: &[mmb::Stmt], s: &mut u64) -> Vec
     d
 }
 
+/// A few changed bytes in the proof stream (`lo..hi`), some copied from
+/// elsewhere in it so that they are plausible commands.
+fn mutate_proof(orig: &[u8], lo: usize, hi: usize, s: &mut u64) -> Vec<u8> {
+    let mut d = orig.to_vec();
+    for _ in 0..1 + rng(s) % 3 {
+        let pos = lo + rng(s) as usize % (hi - lo);
+        match rng(s) % 5 {
+            0 => d[pos] = d[pos].wrapping_add(1),
+            1 => d[pos] = d[pos].wrapping_sub(1),
+            2 => d[pos] ^= 1 << (rng(s) % 8),
+            3 => d[pos] = orig[lo + rng(s) as usize % (hi - lo)],
+            _ => d[pos] = rng(s) as u8,
+        }
+    }
+    d
+}
+
 /// Proofs (reference checker) and specification, as the tool decides them.
 fn ours(d: &[u8], spec_text: &[u8]) -> Result<(), String> {
     let m = mmb::Mmb::parse(d)?;
@@ -175,10 +193,11 @@ fn main() {
     }
 
     // [both accept, both reject, only mm0-c accepts, UNSOUND, mm0-c crashed or hung]
-    let n: [[AtomicU64; 5]; 2] = Default::default();
+    let n: [[AtomicU64; 5]; 3] = Default::default();
+    let (p_lo, p_hi) = (m0.p_proof, st0.last().unwrap().next);
     (0..iters).into_par_iter().filter(|it| only.is_none_or(|o| o == *it)).for_each(|it| {
         let mut s = 0x9E3779B97F4A7C15u64 ^ (it + 1).wrapping_mul(0xD1B54A32D192ED03);
-        let kind = (it % 2) as usize;
+        let kind = (it % 3) as usize;
         let (d, t);
         if kind == 0 {
             d = orig.clone();
@@ -191,7 +210,7 @@ fn main() {
             }
             t = x;
         } else {
-            d = mutate_mmb(&orig, &m0, &pubs, &mut s);
+            d = if kind == 1 { mutate_mmb(&orig, &m0, &pubs, &mut s) } else { mutate_proof(&orig, p_lo, p_hi, &mut s) };
             t = text.clone();
         }
         let mine = ours(&d, &t);
@@ -236,7 +255,7 @@ fn main() {
             let _ = std::fs::remove_file(&ft);
         }
     });
-    for (k, name) in ["spec mutants", "table mutants"].iter().enumerate() {
+    for (k, name) in ["spec mutants", "table mutants", "proof mutants"].iter().enumerate() {
         let v: Vec<u64> = n[k].iter().map(|x| x.load(Relaxed)).collect();
         println!(
             "{name}: both accept {}, both reject {}, only mm0-c accepts {}, UNSOUND {}; mm0-c crashed or timed out {}",

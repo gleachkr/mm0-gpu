@@ -72,6 +72,8 @@
             pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.clippy
             pkgs.perf
             pkgs.vulkan-tools
+            # llvm-profdata matching rustc, for tools/build-pgo.sh
+            pkgs.rustc.llvmPackages.llvm
             (mm0-c system)
           ];
           # for binaries built with cargo in this shell (outside NixOS, run

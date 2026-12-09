@@ -190,6 +190,10 @@ pub struct Gpu {
     pipes: HashMap<String, vk::Pipeline>,
     bufs: Vec<Buf>,
     stage: Buf,
+    /// More staging buffers for `upload_piped`, so that filling overlaps copying.
+    tstage: Vec<Buf>,
+    /// Time spent in each step of the set-up.
+    laps: Vec<(&'static str, f64)>,
     /// Batch staging buffers, filled by `fill` (possibly on another thread).
     bstage: Vec<Buf>,
     /// Small host-visible buffer for reading results back.
@@ -277,8 +281,12 @@ pub fn fill(st: Stage, m: &Mmb, rows: &[SRow], hi: usize) -> bool {
 
 impl Gpu {
     /// `cap`: token capacity of the per-token buffers.
-    pub fn new(m: &Mmb, t: &Tables, max_stmts: usize, cap: u64, opts: Opts) -> Gpu {
+    /// Open the device and allocate the buffers. This needs only the file's
+    /// header; `load_file` and `load_tables` must follow before `check`.
+    pub fn new(m: &Mmb, max_stmts: usize, cap: u64, opts: Opts) -> Gpu {
         unsafe {
+            let lap0 = Instant::now();
+            let mut laps: Vec<(&str, f64)> = vec![];
             let entry = ash::Entry::load().expect("vulkan loader");
             let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
             let inst = entry
@@ -315,6 +323,7 @@ impl Gpu {
                 .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
                 .unwrap()[0];
 
+            laps.push(("device", lap0.elapsed().as_secs_f64()));
             // Shaders.
             let src = shader_source(&opts);
             let module = match naga::front::wgsl::parse_str(&src) {
@@ -333,6 +342,7 @@ impl Gpu {
             // cannot bounds-check atomics.
             sopts.bounds_check_policies.index = naga::proc::BoundsCheckPolicy::ReadZeroSkipWrite;
             let spv = naga::back::spv::write_vec(&module, &info, &sopts, None).unwrap();
+            laps.push(("wgsl to spir-v", lap0.elapsed().as_secs_f64()));
             let sm = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv), None).unwrap();
             let binds: Vec<_> = (0..NBIND as u32)
                 .map(|b| {
@@ -375,6 +385,7 @@ impl Gpu {
                 pipes.insert(n, p);
             }
 
+            laps.push(("pipelines", lap0.elapsed().as_secs_f64()));
             // Buffers.
             let mp = inst.get_physical_device_memory_properties(pd);
             let mk = |size: u64, host: bool| -> Buf {
@@ -419,8 +430,8 @@ impl Gpu {
                 (4096, true),                                 // G
                 (cap * 4 + 256, false),                       // BY
                 (w(max_stmts * 12 + 12), false),              // SR
-                (w(t.terms.len() * 8), false),                // TM
-                (w(t.thms.len() * 8), false),                 // TH
+                (w(m.terms.len() * 8), false),                // TM
+                (w(m.thms.len() * 8), false),                 // TH
                 (m.p_proof as u64 + 64, false),               // TB
                 (w(128), false),                              // SO
                 (cap * if opts.fastk != 0 { 14 } else { 8 } + w(max_stmts * 8) + 65536, false), // S
@@ -433,6 +444,7 @@ impl Gpu {
             ];
             let bufs: Vec<Buf> = sizes.iter().map(|&(s, h)| mk(s, h)).collect();
             let stage = mk(64 << 20, true);
+            let tstage: Vec<Buf> = (0..3).map(|_| mk(64 << 20, true)).collect();
             let bstage: Vec<Buf> = (0..3).map(|_| mk(cap * 4 + 4096 + w(max_stmts * 12 + 12), true)).collect();
             let rback = mk(w(max_stmts + 16), true);
 
@@ -470,9 +482,10 @@ impl Gpu {
             dev.update_descriptor_sets(&writes, &[]);
 
             let mut g = Gpu {
-                dev, q, cb, layout, ds, pipes, bufs, stage, bstage, rback, cap,
-                nterms: t.terms.len() as u32,
-                nthms: t.thms.len() as u32,
+                dev, q, cb, layout, ds, pipes, bufs, stage, tstage, bstage, rback, cap,
+                nterms: m.terms.len() as u32,
+                nthms: m.thms.len() as u32,
+                laps: vec![],
                 pv: [0; PBLOCK],
                 recorded: 0,
                 profile: std::env::var("MM0_TIMES").is_ok(),
@@ -482,31 +495,56 @@ impl Gpu {
                 opts,
                 ndef: 0,
             };
-            assert!(!opts.arena || t.terms.len() < 1 << 20, "arena layout: too many terms for the node header");
-            // Static tables: rows, and the raw file up to the proof stream.
-            let rows = |v: &[crate::tables::Row]| -> Vec<u32> {
-                v.iter().flat_map(|r| [r.nargs | r.flags << 16, r.aux, r.p_args, r.upos, r.need, 0, 0, 0]).collect()
-            };
-            g.upload(B_TM, bytemuck::cast_slice(&rows(&t.terms)), 0, 0);
-            g.upload(B_TH, bytemuck::cast_slice(&rows(&t.thms)), 0, 0);
-            g.upload(B_TB, &m.d[..m.p_proof], 16, 0);
-            let mut so = [0u32; 128];
-            for (i, &s) in m.sorts.iter().enumerate() {
-                so[i] = s as u32;
+            assert!(!opts.arena || m.terms.len() < 1 << 20, "arena layout: too many terms for the node header");
+            laps.push(("buffers", lap0.elapsed().as_secs_f64()));
+            let mut prev = 0.0;
+            for (n, t) in laps {
+                g.laps.push((n, t - prev));
+                prev = t;
             }
-            g.upload(B_SO, bytemuck::cast_slice(&so), 0, 0);
-            // Parse every unify stream on the GPU (hypothesis counts,
-            // scratch needs, well-formedness).
-            let t0 = Instant::now();
-            g.set(Pm::NTERMS, g.nterms);
-            g.set(Pm::NTHMS, g.nthms);
-            g.set(Pm::TBLEN, m.p_proof as u32);
-            g.run("streams", g.nterms as u64 + g.nthms as u64);
-            g.run("streams_fix", g.nterms as u64 + g.nthms as u64);
-            g.flush();
-            g.times.clear();
-            g.times.push(("streams".into(), t0.elapsed().as_secs_f64()));
             g
+        }
+    }
+
+    /// Upload the file up to the proof stream (the binders and unify streams
+    /// of every term and theorem). That part of the file must have been read.
+    pub fn load_file(&mut self, m: &Mmb) {
+        let t0 = Instant::now();
+        self.upload_piped(B_TB, &m.d[..m.p_proof], 16);
+        let mut so = [0u32; 128];
+        for (i, &s) in m.sorts.iter().enumerate() {
+            so[i] = s as u32;
+        }
+        self.upload(B_SO, bytemuck::cast_slice(&so), 0, 0);
+        self.laps.push(("file upload", t0.elapsed().as_secs_f64()));
+    }
+
+    /// Upload the table rows and parse every unify stream on the GPU
+    /// (hypothesis counts, scratch needs, well-formedness). Comes after
+    /// `load_file`.
+    pub fn load_tables(&mut self, m: &Mmb, t: &Tables) {
+        let t0 = Instant::now();
+        assert!(t.terms.len() == m.terms.len() && t.thms.len() == m.thms.len());
+        let rows = |v: &[crate::tables::Row]| -> Vec<u32> {
+            v.iter().flat_map(|r| [r.nargs | r.flags << 16, r.aux, r.p_args, r.upos, r.need, 0, 0, 0]).collect()
+        };
+        self.upload(B_TM, bytemuck::cast_slice(&rows(&t.terms)), 0, 0);
+        self.upload(B_TH, bytemuck::cast_slice(&rows(&t.thms)), 0, 0);
+        self.laps.push(("row upload", t0.elapsed().as_secs_f64()));
+        let t0 = Instant::now();
+        self.set(Pm::NTERMS, self.nterms);
+        self.set(Pm::NTHMS, self.nthms);
+        self.set(Pm::TBLEN, m.p_proof as u32);
+        self.run("streams", self.nterms as u64 + self.nthms as u64);
+        self.run("streams_fix", self.nterms as u64 + self.nthms as u64);
+        self.flush();
+        self.times.clear();
+        self.times.push(("streams".into(), t0.elapsed().as_secs_f64()));
+        self.laps.push(("stream parse", t0.elapsed().as_secs_f64()));
+        if std::env::var_os("MM0_TIMES").is_some() {
+            for (n, t) in &self.laps {
+                eprintln!("    engine: {n:<15} {:.1} ms", t * 1e3);
+            }
         }
     }
 
@@ -567,6 +605,56 @@ impl Gpu {
             self.submit(|dev, cb| unsafe { dev.cmd_copy_buffer(cb, src, dst, &[region]) });
             done += n;
         }
+    }
+
+    /// `upload` to the start of buffer `b` for big data: helper threads fill
+    /// the staging buffers while the GPU copies from the ones already full.
+    /// (Filling is the slower half; the pieces may land in any order.)
+    fn upload_piped(&mut self, b: usize, data: &[u8], pad: usize) {
+        let total = data.len() + pad;
+        assert!(total as u64 <= self.bufs[b].size, "upload too large for buffer {b}");
+        let piece = self.stage.size as usize - 4096;
+        let bufs: Vec<&Buf> = std::iter::once(&self.stage).chain(&self.tstage).collect();
+        let stages: Vec<Stage> = bufs.iter().map(|b| Stage { ptr: b.ptr, size: piece }).collect();
+        let handles: Vec<vk::Buffer> = bufs.iter().map(|b| b.buf).collect();
+        let stages = &stages;
+        // (stage, offset, length) of a filled piece; and the stages free to fill
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, usize)>(stages.len());
+        let (free_tx, free_rx) = std::sync::mpsc::channel::<usize>();
+        for i in 0..stages.len() {
+            free_tx.send(i).unwrap();
+        }
+        let free_rx = std::sync::Mutex::new(free_rx);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (free_rx, next) = (&free_rx, &next);
+        std::thread::scope(|sc| {
+            for _ in 0..stages.len() - 1 {
+                let tx = tx.clone();
+                sc.spawn(move || loop {
+                    let done = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * piece;
+                    if done >= total {
+                        return;
+                    }
+                    let n = (total - done).min(piece);
+                    let Ok(i) = free_rx.lock().unwrap().recv() else { return };
+                    let from_data = data.len().saturating_sub(done).min(n);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(data.as_ptr().add(done.min(data.len())), stages[i].ptr, from_data);
+                        std::ptr::write_bytes(stages[i].ptr.add(from_data), 0, n - from_data);
+                    }
+                    if tx.send((i, done, n)).is_err() {
+                        return;
+                    }
+                });
+            }
+            drop(tx);
+            for (i, done, n) in rx {
+                let (src, dst) = (handles[i], self.bufs[b].buf);
+                let region = vk::BufferCopy::default().dst_offset(done as u64).size(n as u64);
+                self.submit(|dev, cb| unsafe { dev.cmd_copy_buffer(cb, src, dst, &[region]) });
+                let _ = free_tx.send(i);
+            }
+        });
     }
 
     /// Read `len` words of buffer `b` starting at word `off`.

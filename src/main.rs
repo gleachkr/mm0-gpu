@@ -172,25 +172,32 @@ fn main() {
                 if mode != 2 {
                     return;
                 }
-                // The term and theorem tables come first in the file.
-                feed.wait_read(m.p_proof);
-                let tb = tables::Tables::build(m, false);
-                let mut g = gpu::Gpu::new(m, &tb, 1 << 19, cap, opts);
+                // The engine needs only the header to start; the tables it
+                // loads come first in the file.
+                let mut g = gpu::Gpu::new(m, 1 << 19, cap, opts);
+                let tb = std::sync::OnceLock::new();
                 let tb = &tb;
-                eprintln!("setup (tables, engine) {:.3}s", t0.elapsed().as_secs_f64());
-                let tb_ = Instant::now();
+                let (tb_tx, tb_rx) = std::sync::mpsc::channel::<()>();
+                let mut tb_ = Instant::now();
                 let maxb = (cap * 2) as usize;
                 let stages = g.stages();
                 let stages = &stages;
                 // An uploader thread copies batch i into staging buffer i % 2 while
                 // the GPU works on batch i - 1. It may refill a buffer only once the
-                // GPU has copied the batch it held (i - 2) into VRAM.
+                // GPU has copied the batch it held (i - 2) into VRAM. Before
+                // that it builds the tables, while this thread uploads the file's.
                 let copied = std::sync::atomic::AtomicUsize::new(0);
                 let copied = &copied;
                 let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, std::ops::Range<usize>, Vec<flat::SRow>)>(0);
-                let (need_cpu, nb, bytes, bailed, gr) = (&mut need_cpu, &mut nb, &mut bytes, &mut bailed, &mut g);
+                let (need_cpu, nb, bytes, bailed, gr, tb_r) = (&mut need_cpu, &mut nb, &mut bytes, &mut bailed, &mut g, &mut tb_);
                 std::thread::scope(move |sc| {
                 sc.spawn(move || {
+                    feed.wait_read(m.p_proof);
+                    let tb = tb.get_or_init(|| tables::Tables::build(m, false));
+                    if std::env::var_os("MM0_TIMES").is_some() {
+                        eprintln!("  tables built at {:.3}s", t0.elapsed().as_secs_f64());
+                    }
+                    let _ = tb_tx.send(());
                     let mut i = 0;
                     while let Some(r) = feed.claim(maxb, maxb, (1 << 19) - 1) {
                         let stmts = &feed.stmts.get()[r.clone()];
@@ -205,6 +212,12 @@ fn main() {
                         i += 1;
                     }
                 });
+                feed.wait_read(m.p_proof);
+                gr.load_file(m);
+                tb_rx.recv().expect("table builder");
+                gr.load_tables(m, tb.get().unwrap());
+                eprintln!("setup (tables, engine) {:.3}s", t0.elapsed().as_secs_f64());
+                *tb_r = Instant::now();
                 for (i, r0, rows) in rx {
                     let stmts = feed.stmts.get();
                     // The stack only grows when a batch has to be split; the
@@ -353,5 +366,9 @@ fn main() {
             Some(None) => unreachable!("the statement walk failed"),
             None => eprintln!("proofs OK (the .mm0 specification was NOT checked)"),
         }
+        // The verdict is out: leave without unwinding. Freeing the engine's
+        // buffers and the tables one by one takes far longer than letting
+        // the kernel drop them with the process.
+        std::process::exit(0);
     });
 }

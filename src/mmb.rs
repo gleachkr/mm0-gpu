@@ -101,15 +101,12 @@ pub fn rd64(d: &[u8], p: usize) -> u64 {
 /// Requires `p + CMD_MAX_SIZE <= d.len()`, as mm0-c does.
 #[inline(always)]
 pub fn unpack(d: &[u8], p: usize) -> Res<(u8, u32, usize)> {
-    ensure!("command out of range", p + CMD_MAX_SIZE <= d.len());
-    let b = d[p];
-    let w = rd32(d, p + 1);
-    Ok(match b >> 6 {
-        0 => (b & 0x3F, 0, 1),
-        1 => (b & 0x3F, w & 0xFF, 2),
-        2 => (b & 0x3F, w & 0xFFFF, 3),
-        _ => (b & 0x3F, w, 5),
-    })
+    const SIZE: [usize; 4] = [1, 2, 3, 5];
+    const MASK: [u32; 4] = [0, 0xFF, 0xFFFF, !0];
+    let Some(c) = d.get(p..p + CMD_MAX_SIZE) else { return Err("command out of range") };
+    let k = (c[0] >> 6) as usize;
+    let w = u32::from_le_bytes([c[1], c[2], c[3], c[4]]);
+    Ok((c[0] & 0x3F, w & MASK[k], SIZE[k]))
 }
 
 impl<'a> Mmb<'a> {

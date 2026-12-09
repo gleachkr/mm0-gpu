@@ -22,7 +22,9 @@ fn main() {
     for n in std::env::var("MM0_LAYOUT").unwrap_or_default().split(',').filter(|n| !n.is_empty()) {
         assert!(opts.enable(n), "unknown layout {n}");
     }
-    let mut g = gpu::Gpu::new(&m0, &tb, st0.len() + 64, 4 << 20, opts);
+    let mut g = gpu::Gpu::new(&m0, st0.len() + 64, 4 << 20, opts);
+    g.load_file(&m0);
+    g.load_tables(&m0, &tb);
     let (mut unsound, mut skipped, mut bail, mut vs_flat_rej, mut vs_flat_acc, mut touched_ok, mut touched_gpu_ok) = (0, 0, 0, 0, 0, 0, 0);
     for it in 0..iters {
         let mut s = 0x9E3779B97F4A7C15u64 ^ (it + 1).wrapping_mul(0xD1B54A32D192ED03);
